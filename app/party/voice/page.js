@@ -16,13 +16,76 @@ export default function VoicePartyPage() {
   const [error, setError] = useState("");
   const [messages, setMessages] = useState([]);
   const [inputText, setInputText] = useState("");
+  const [speaking, setSpeaking] = useState(false);
   const wsRef = useRef(null);
   const messagesEndRef = useRef(null);
-  const responseBufferRef = useRef("");
+  const audioContextRef = useRef(null);
+  const audioQueueRef = useRef([]);
+  const isPlayingRef = useRef(false);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
+
+  // Initialize AudioContext
+  const initAudio = () => {
+    if (!audioContextRef.current) {
+      audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)({
+        sampleRate: 24000,
+      });
+    }
+    return audioContextRef.current;
+  };
+
+  // Play audio from base64 PCM data
+  const playAudio = async (base64Data) => {
+    const audioContext = initAudio();
+
+    // Decode base64 to binary
+    const binaryString = atob(base64Data);
+    const bytes = new Uint8Array(binaryString.length);
+    for (let i = 0; i < binaryString.length; i++) {
+      bytes[i] = binaryString.charCodeAt(i);
+    }
+
+    // Convert to Int16 (16-bit PCM)
+    const int16Array = new Int16Array(bytes.buffer);
+
+    // Convert to Float32 for Web Audio API
+    const float32Array = new Float32Array(int16Array.length);
+    for (let i = 0; i < int16Array.length; i++) {
+      float32Array[i] = int16Array[i] / 32768.0;
+    }
+
+    // Create audio buffer
+    const audioBuffer = audioContext.createBuffer(1, float32Array.length, 24000);
+    audioBuffer.getChannelData(0).set(float32Array);
+
+    // Queue and play
+    audioQueueRef.current.push(audioBuffer);
+    if (!isPlayingRef.current) {
+      playNextInQueue();
+    }
+  };
+
+  const playNextInQueue = () => {
+    const audioContext = audioContextRef.current;
+    if (!audioContext || audioQueueRef.current.length === 0) {
+      isPlayingRef.current = false;
+      setSpeaking(false);
+      return;
+    }
+
+    isPlayingRef.current = true;
+    setSpeaking(true);
+
+    const buffer = audioQueueRef.current.shift();
+    const source = audioContext.createBufferSource();
+    source.buffer = buffer;
+    source.connect(audioContext.destination);
+    source.onended = playNextInQueue;
+    source.start();
+  };
 
   const connectToVoice = async () => {
     setConnecting(true);
@@ -38,63 +101,97 @@ export default function VoicePartyPage() {
         return;
       }
 
+      initAudio();
+
       const { wsUrl, model } = data;
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
       ws.onopen = () => {
-        const setupMsg = {
+        console.log("WS Connected, sending setup...");
+        const configMessage = {
           setup: {
             model,
-            generationConfig: { responseModalities: ["TEXT"] },
+            generationConfig: {
+              responseModalities: ["AUDIO"],
+            },
             systemInstruction: {
               parts: [{
-                text: `You are Rocky, a passionate Indian cricket fan in a voice call watching India vs Australia. Talk casually in Hindi-English mix. React to match events, crack jokes. Keep responses short (1-2 lines). Never break character.`
+                text: "You are Rocky, a passionate Indian cricket fan watching India vs Australia. Talk casually in Hindi-English mix. React to match events, crack jokes. Keep responses short (1-2 lines). Never break character."
               }]
             },
-            tools: [{ googleSearch: {} }],
           },
         };
-        ws.send(JSON.stringify(setupMsg));
+        ws.send(JSON.stringify(configMessage));
       };
 
-      ws.onmessage = (event) => {
-        const data = JSON.parse(event.data);
+      ws.onmessage = async (event) => {
+        let data;
+        if (event.data instanceof Blob) {
+          const text = await event.data.text();
+          try {
+            data = JSON.parse(text);
+          } catch {
+            return;
+          }
+        } else {
+          data = JSON.parse(event.data);
+        }
+        console.log("WS Message:", data);
 
         if (data.setupComplete) {
+          console.log("Setup complete!");
           setConnected(true);
           setConnecting(false);
+          // Send initial greeting
           setTimeout(() => {
-            sendToWs("Hey everyone! Match shuru ho gaya kya?");
+            sendToWs("Hey Rocky! Match shuru ho gaya kya? Score kya hai?");
+            setMessages(prev => [...prev, {
+              id: Date.now(),
+              avatar: "😎",
+              name: "You",
+              text: "Hey Rocky! Match shuru ho gaya kya? Score kya hai?",
+              isUser: true
+            }]);
           }, 500);
         }
 
+        if (data.error) {
+          console.error("Server error:", data.error);
+          setError(data.error.message || "Server error");
+        }
+
+        // Handle audio data
         if (data.serverContent?.modelTurn?.parts) {
           for (const part of data.serverContent.modelTurn.parts) {
-            if (part.text) {
-              responseBufferRef.current += part.text;
+            if (part.inlineData?.mimeType?.includes("audio") && part.inlineData?.data) {
+              playAudio(part.inlineData.data);
             }
           }
         }
 
+        // Handle turn complete - add a message indicator
         if (data.serverContent?.turnComplete) {
-          if (responseBufferRef.current.trim()) {
-            setMessages((prev) => [
-              ...prev,
-              { id: Date.now(), avatar: "🔥", name: "Rocky", text: responseBufferRef.current.trim(), isUser: false },
-            ]);
-          }
-          responseBufferRef.current = "";
+          setMessages(prev => [...prev, {
+            id: Date.now(),
+            avatar: "🔥",
+            name: "Rocky",
+            text: "🎤 Speaking...",
+            isAudio: true,
+            isUser: false
+          }]);
         }
       };
 
-      ws.onerror = () => {
+      ws.onerror = (e) => {
+        console.error("WS Error:", e);
         setError("Connection failed");
         setConnecting(false);
         setConnected(false);
       };
 
-      ws.onclose = () => {
+      ws.onclose = (e) => {
+        console.log("WS Closed:", e.code, e.reason);
         setConnected(false);
         setConnecting(false);
       };
@@ -117,13 +214,16 @@ export default function VoicePartyPage() {
 
   const sendMessage = () => {
     if (!inputText.trim() || !connected) return;
-    setMessages((prev) => [...prev, { id: Date.now(), avatar: "😎", name: "You", text: inputText, isUser: true }]);
+    setMessages(prev => [...prev, { id: Date.now(), avatar: "😎", name: "You", text: inputText, isUser: true }]);
     sendToWs(inputText);
     setInputText("");
   };
 
   const disconnect = () => {
     wsRef.current?.close();
+    audioContextRef.current?.close();
+    audioContextRef.current = null;
+    audioQueueRef.current = [];
     setConnected(false);
     setMessages([]);
   };
@@ -147,7 +247,7 @@ export default function VoicePartyPage() {
         <div className="flex justify-center gap-4 py-4">
           {voiceFriends.map((f) => (
             <div key={f.id} className="flex flex-col items-center">
-              <div className={`w-14 h-14 rounded-full glass-strong flex items-center justify-center text-2xl relative ${connected ? "ring-2 ring-green-500/50" : ""}`}>
+              <div className={`w-14 h-14 rounded-full glass-strong flex items-center justify-center text-2xl relative ${connected ? "ring-2 ring-green-500/50" : ""} ${speaking && f.id === "rocky" ? "animate-pulse ring-4 ring-orange-500/50" : ""}`}>
                 {f.avatar}
                 {connected && (
                   <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-green-500 border-2 border-black flex items-center justify-center">
